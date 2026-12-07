@@ -10,7 +10,7 @@
 # =====================================================================
 
 AZAR_VERSION="1.0.0"
-AZAR_REPO_RAW="${AZAR_REPO_RAW:-https://raw.githubusercontent.com/vmmks/gretls/main/azar.sh}"
+AZAR_REPO_RAW="${AZAR_REPO_RAW:-https://raw.githubusercontent.com/vmmks/azar/main/azar.sh}"
 MIN_XRAY="25.10.15"
 
 BASE=/usr/local/azar
