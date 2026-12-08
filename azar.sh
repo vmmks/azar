@@ -9,7 +9,7 @@
 #  The foreign server opens NO ports; it connects to Iran (reverse).
 # =====================================================================
 
-AZAR_VERSION="1.0.0"
+AZAR_VERSION="1.1.0"
 AZAR_REPO_RAW="${AZAR_REPO_RAW:-https://raw.githubusercontent.com/vmmks/azar/main/azar.sh}"
 MIN_XRAY="25.10.15"
 
@@ -26,22 +26,67 @@ SYSCTL_FILE=/etc/sysctl.d/99-azar.conf
 SNI_CANDIDATES="www.digikala.com www.aparat.com divar.ir snapp.ir www.filimo.com www.namava.ir torob.com www.varzesh3.com www.isna.ir www.irna.ir web.bale.ai web.rubika.ir tapsi.ir"
 
 # ---------------------------------------------------------------- ui --
-R='\033[0;31m'; G='\033[0;32m'; Y='\033[1;33m'; B='\033[0;36m'; W='\033[1m'; N='\033[0m'
-info() { echo -e "${B}[*]${N} $*"; }
-ok()   { echo -e "${G}[+]${N} $*"; }
-warn() { echo -e "${Y}[!]${N} $*"; }
-err()  { echo -e "${R}[x]${N} $*"; }
-line() { echo -e "${B}------------------------------------------------------------${N}"; }
-pause(){ echo; read -rp "Press Enter to continue..." _; }
+export LC_ALL=C.UTF-8
+c256() { printf '\033[38;5;%sm' "$1"; }
+R=$(c256 203); G=$(c256 114); Y=$(c256 221); B=$(c256 117); W='\033[1m'; N='\033[0m'
+ACC=$(c256 208); ACC2=$(c256 214); GR=$(c256 245); DIM='\033[2m'
+BOXW=$(( $(tput cols 2>/dev/null || echo 80) - 6 )); [ "$BOXW" -gt 46 ] && BOXW=46; [ "$BOXW" -lt 30 ] && BOXW=30
+
+info() { echo -e "  ${B}›${N} $*"; }
+ok()   { echo -e "  ${G}✔${N} $*"; }
+warn() { echo -e "  ${Y}▲${N} $*"; }
+err()  { echo -e "  ${R}✖${N} $*"; }
+rep()  { local s="" i; for ((i = 0; i < $2; i++)); do s+="$1"; done; printf '%s' "$s"; }
+line() { echo -e "  ${GR}$(rep ─ $BOXW)${N}"; }
+pause(){ echo; read -rp "$(echo -e "  ${GR}Press Enter to continue…${N}")" _; }
+
+banner() {
+  local cols=(196 202 208 214 220 226) i=0 l
+  echo
+  while IFS= read -r l; do printf '  %s%s%b\n' "$(c256 "${cols[$i]}")" "$l" "$N"; i=$((i + 1)); done <<'EOF'
+ █████╗ ███████╗ █████╗ ██████╗
+██╔══██╗╚══███╔╝██╔══██╗██╔══██╗
+███████║  ███╔╝ ███████║██████╔╝
+██╔══██║ ███╔╝  ██╔══██║██╔══██╗
+██║  ██║███████╗██║  ██║██║  ██║
+╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝╚═╝  ╚═╝
+EOF
+  echo -e "  ${GR}encrypted reverse tunnel  ·  REALITY  ·  v$AZAR_VERSION${N}"
+}
+
+vlen() { local p; p=$(printf '%b' "$1" | sed 's/\x1b\[[0-9;]*m//g'); echo "${#p}"; }
+box_top() { echo -e "  ${GR}╭$(rep ─ $BOXW)╮${N}"; }
+box_bot() { echo -e "  ${GR}╰$(rep ─ $BOXW)╯${N}"; }
+box_row() { # box_row "text with colors"
+  local pad=$((BOXW - 2 - $(vlen "$1"))); [ $pad -lt 0 ] && pad=0
+  printf '  %b│%b %b%*s %b│%b\n' "$GR" "$N" "$1" "$pad" "" "$GR" "$N"
+}
+section() { echo; echo -e "  ${ACC}▍${N}${W}$1${N}"; }
+item() { printf '    %b%3s%b  %b\n' "$ACC2" "$1" "$N" "$2"; }
+kv() { printf '    %b%-16s%b %b\n' "$GR" "$1" "$N" "$2"; }
+dot() { [ "$1" = active ] && echo -e "${G}●${N} active" || echo -e "${R}●${N} ${1:-stopped}"; }
+
+STEP=0; STEPS=0
+step() { STEP=$((STEP + 1)); echo; echo -e "  ${ACC}[$STEP/$STEPS]${N} ${W}$1${N}"; [ -n "$2" ] && echo -e "        ${GR}$2${N}"; }
+
+spin() { # spin "message" command...   (runs command, shows a spinner)
+  local msg="$1"; shift
+  "$@" & local pid=$! f='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏' i=0
+  while kill -0 "$pid" 2>/dev/null; do
+    printf '\r  %b%s%b %s' "$ACC" "${f:$((i % 10)):1}" "$N" "$msg"; i=$((i + 1)); sleep 0.1
+  done
+  wait "$pid"; local rc=$?
+  printf '\r\033[K'; return $rc
+}
 
 ask() { # ask "Question" default -> REPLY
   local q="$1" d="$2" a
-  if [ -n "$d" ]; then read -rp "$(echo -e "${W}$q${N} [$d]: ")" a; REPLY="${a:-$d}"
-  else read -rp "$(echo -e "${W}$q${N}: ")" a; REPLY="$a"; fi
+  if [ -n "$d" ]; then read -rp "$(echo -e "  ${ACC}❯${N} ${W}$q${N} ${GR}[$d]${N} ")" a || { echo; exit 0; }; REPLY="${a:-$d}"
+  else read -rp "$(echo -e "  ${ACC}❯${N} ${W}$q${N} ")" a || { echo; exit 0; }; REPLY="$a"; fi
 }
 confirm() { # confirm "Question" y|n
   local d="${2:-y}" a
-  read -rp "$(echo -e "${W}$1${N} [$( [ "$d" = y ] && echo Y/n || echo y/N)]: ")" a
+  read -rp "$(echo -e "  ${ACC}❯${N} ${W}$1${N} ${GR}[$( [ "$d" = y ] && echo Y/n || echo y/N)]${N} ")" a || { echo; exit 0; }
   a="${a:-$d}"; [[ "$a" =~ ^[Yy] ]]
 }
 
@@ -239,8 +284,7 @@ install_xray() { # $1 = force
   esac
   local url="${AZAR_XRAY_URL:-https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-$a.zip}"
   local tmp; tmp=$(mktemp -d)
-  info "Downloading Xray core..."
-  if curl -fL --connect-timeout 15 -m 600 -o "$tmp/x.zip" "$url" 2>/dev/null && unzip -oq "$tmp/x.zip" -d "$tmp/x" 2>/dev/null \
+  if spin "Downloading Xray core…" curl -fsL --connect-timeout 15 -m 600 -o "$tmp/x.zip" "$url" && unzip -oq "$tmp/x.zip" -d "$tmp/x" 2>/dev/null \
      && ver_ok "$(xray_ver "$tmp/x/xray")"; then
     install -m 755 "$tmp/x/xray" "$XRAY"; cp -f "$tmp"/x/*.dat "$BASE/" 2>/dev/null
   else
@@ -251,8 +295,8 @@ install_xray() { # $1 = force
       install -m 755 "$xui" "$XRAY"; cp -f /usr/local/x-ui/bin/*.dat "$BASE/" 2>/dev/null
     else
       [ -n "$xui" ] && warn "3x-ui core is $(xray_ver "$xui"), need >= $MIN_XRAY."
-      echo "Upload Xray-linux-$a.zip (from github.com/XTLS/Xray-core/releases) to this server,"
-      echo "for example with: scp Xray-linux-$a.zip root@THIS_SERVER:/root/"
+      echo "    Upload Xray-linux-$a.zip (from github.com/XTLS/Xray-core/releases) to this server,"
+      echo "    for example: scp Xray-linux-$a.zip root@THIS_SERVER:/root/"
       ask "Path to the zip file (empty = cancel)" ""
       [ -f "$REPLY" ] && unzip -oq "$REPLY" -d "$tmp/m" 2>/dev/null && ver_ok "$(xray_ver "$tmp/m/xray")" \
         || { err "No usable Xray core (need >= $MIN_XRAY)."; rm -rf "$tmp"; return 1; }
@@ -269,10 +313,10 @@ self_install() {
   if [ -f "$src" ] && [ "$src" != "$BIN" ] && grep -q AZAR_VERSION "$src" 2>/dev/null; then
     install -m 755 "$src" "$BIN"
   elif [ "$src" != "$BIN" ]; then
-    curl -fsSL --connect-timeout 15 "$AZAR_REPO_RAW" -o "$BIN.tmp" 2>/dev/null && grep -q AZAR_VERSION "$BIN.tmp" \
+    curl -fsSL --connect-timeout 15 "$AZAR_REPO_RAW?t=$(date +%s)" -o "$BIN.tmp" 2>/dev/null && grep -q AZAR_VERSION "$BIN.tmp" \
       && install -m 755 "$BIN.tmp" "$BIN"; rm -f "$BIN.tmp"
   fi
-  [ -x "$BIN" ] && ok "Menu command installed: ${W}azar${N}" || warn "Could not install the 'azar' command (run the script again to open the menu)."
+  [ -x "$BIN" ] && ok "Menu command installed — type ${W}azar${N} any time to open this menu" || warn "Could not install the 'azar' command (run the script again to open the menu)."
 }
 
 write_units() {
@@ -319,12 +363,13 @@ EOF
 }
 
 apply_config() { # generate + validate + (re)start
-  py gen "$CONF.new" || { err "Config generation failed."; return 1; }
-  local out; out=$("$XRAY" run -test -c "$CONF.new" 2>&1)
+  local nc="$ETC/config.next.json"
+  py gen "$nc" || { err "Config generation failed."; return 1; }
+  local out; out=$("$XRAY" run -test -c "$nc" 2>&1)
   if ! echo "$out" | grep -q "Configuration OK"; then
-    err "Xray rejected the config:"; echo "$out" | tail -5; rm -f "$CONF.new"; return 1
+    err "Xray rejected the config:"; echo "$out" | tail -5; rm -f "$nc"; return 1
   fi
-  mv -f "$CONF.new" "$CONF"; chown root:nogroup "$CONF"; chmod 640 "$CONF"
+  mv -f "$nc" "$CONF"; chown root:nogroup "$CONF"; chmod 640 "$CONF"
   systemctl enable "$SVC" >/dev/null 2>&1
   systemctl restart "$SVC"; sleep 2
   if systemctl is-active --quiet "$SVC"; then ok "Azar service is running."
@@ -376,16 +421,17 @@ sni_ok() { # prints handshake ms if domain gives TLS 1.3 with SNI
 }
 
 choose_sni() {
-  info "Testing camouflage domains from this server (TLS 1.3 required)..."
   local good=() d ms
   for d in $SNI_CANDIDATES; do
-    if ms=$(sni_ok "$d"); then good+=("$ms $d"); echo -e "   ${G}OK${N}  $d (${ms}ms)"; else echo -e "   ${R}--${N}  $d"; fi
+    printf '    %b·%b %s' "$GR" "$N" "$d"
+    if ms=$(sni_ok "$d"); then good+=("$ms $d"); printf '\r\033[K    %b✔%b %-22s %b%sms%b\n' "$G" "$N" "$d" "$GR" "$ms" "$N"
+    else printf '\r\033[K    %b✖ %-22s unavailable%b\n' "$GR" "$d" "$N"; fi
   done
   local sorted=(); [ ${#good[@]} -gt 0 ] && mapfile -t sorted < <(printf '%s\n' "${good[@]}" | sort -n | awk '{print $2}')
   echo
   if [ ${#sorted[@]} -gt 0 ]; then
-    local i=1; for d in "${sorted[@]:0:6}"; do echo "  $i) $d"; i=$((i+1)); done
-    echo "  c) Enter my own domain"
+    echo; local i=1; for d in "${sorted[@]:0:6}"; do item "$i" "$d"; i=$((i+1)); done
+    item c "Enter my own domain"
     ask "Choose camouflage domain" 1
     if [[ "$REPLY" =~ ^[0-9]+$ ]] && [ "$REPLY" -ge 1 ] && [ "$REPLY" -le ${#sorted[@]} ]; then
       SNI="${sorted[$((REPLY-1))]}"; return 0; fi
@@ -412,22 +458,22 @@ ask_port() { # ask_port "Question" default -> PORT_OUT (free)
 }
 
 ask_transport() {
-  echo "  1) RAW + REALITY + Vision   (fastest, recommended)"
-  echo "  2) XHTTP + REALITY          (spreads traffic over HTTP requests, harder to throttle, a bit slower)"
+  item 1 "RAW + REALITY + Vision   ${G}fastest · recommended${N}"
+  item 2 "XHTTP + REALITY          ${GR}harder to throttle · a bit slower${N}"
   ask "Transport" "${1:-1}"
   [ "$REPLY" = 2 ] && NET=xhttp || NET=raw
 }
 
 ask_conns() {
   while true; do
-    ask "Parallel connections per Iran IP (1-8)" "${1:-2}"
+    ask "Connections per Iran IP (1-8)" "${1:-2}"
     [[ "$REPLY" =~ ^[1-8]$ ]] && { CONNS=$REPLY; return; }; warn "Enter 1-8."
   done
 }
 
 ask_ips() {
   while true; do
-    ask "Iran server IP(s) for the tunnel, comma separated (more IPs = automatic failover)" "$1"
+    ask "Iran IP(s), comma separated" "$1"
     local ok_all=1 x; IFS=',' read -ra arr <<< "$REPLY"
     for x in "${arr[@]}"; do x="${x// /}"; [[ "$x" =~ ^[0-9a-fA-F:.]+$ ]] || ok_all=0; done
     [ -n "$REPLY" ] && [ $ok_all = 1 ] && { IPS="${REPLY// /}"; return; }; warn "Invalid IP list."
@@ -441,45 +487,50 @@ detect_xui_port() {
 }
 
 show_code() {
-  line; echo -e "${W}Pairing code${N} - paste it on the FOREIGN server (Install > Foreign, or menu > Add Iran server)."
-  echo -e "${Y}Keep it private: it contains the tunnel keys.${N}"; echo
-  echo "$(py code)"; echo; line
+  section "PAIRING CODE"
+  echo -e "    ${GR}Paste it on the FOREIGN server. Keep it private: it holds the tunnel keys.${N}"
+  echo; py code; echo
 }
 
 xui_guide() {
   local sp; sp=$(py get socks)
-  line
-  echo -e "${W}Connect 3x-ui to the tunnel${N} (on this Iran server):"
-  echo " 1) 3x-ui panel > Xray Configs > Outbounds > Add Outbound"
-  echo "      Protocol: socks    Tag: azar    Address: 127.0.0.1    Port: $sp"
-  echo " 2) Make 'azar' the FIRST outbound (default route), or add a routing rule"
-  echo "    that sends your inbounds to outbound 'azar'."
-  echo " 3) Recommended: routing rule  geoip:ir + geosite:ir  ->  direct"
-  echo "    (Iranian sites skip the tunnel: faster and saves foreign bandwidth)."
-  echo " 4) Save and Restart Xray in the panel."
+  section "CONNECT 3X-UI TO THE TUNNEL"
+  item 1 "Panel › Xray Configs › Outbounds › Add Outbound"
+  echo -e "         ${GR}Protocol${N} socks  ${GR}Tag${N} azar  ${GR}Address${N} 127.0.0.1  ${GR}Port${N} $sp"
+  item 2 "Make ${W}azar${N} the FIRST outbound (default route)"
+  item 3 "Rule: geoip:ir + geosite:ir → direct  ${GR}(recommended)${N}"
+  item 4 "Save, then Restart Xray in the panel"
   echo
-  echo "Outbound JSON (if you prefer to paste it):"
-  echo "  {\"tag\":\"azar\",\"protocol\":\"socks\",\"settings\":{\"servers\":[{\"address\":\"127.0.0.1\",\"port\":$sp}]}}"
-  line
+  echo -e "    ${GR}Outbound JSON:${N}"
+  echo "    {\"tag\":\"azar\",\"protocol\":\"socks\",\"settings\":{\"servers\":[{\"address\":\"127.0.0.1\",\"port\":$sp}]}}"
 }
 
 # ----------------------------------------------------------- install --
 install_iran() {
   need_root; install_deps; install_xray || return 1
-  echo; line; echo -e "${W}Install on IRAN server${N}"; line
+  section "INSTALL · IRAN SERVER"
+  STEP=0; STEPS=8
   local dip; dip=$(detect_ip)
+  step "Iran IP(s)" "The foreign server connects to these. 2+ IPs = automatic failover."
   ask_ips "$dip"
   local dp=443; port_busy 443 && dp=8443
-  ask_port "Tunnel port on this server (443 looks most normal)" "$dp"; local TPORT=$PORT_OUT
+  step "Tunnel port" "443 looks the most like normal HTTPS."
+  ask_port "Port" "$dp"; local TPORT=$PORT_OUT
+  step "Transport"
   ask_transport 1
+  step "Parallel connections" "Per Iran IP. More = smoother under load."
   ask_conns 2
+  step "Camouflage domain" "Testing Iranian sites from this server (TLS 1.3 required)…"
   choose_sni
-  ask_port "Local SOCKS port for 3x-ui (127.0.0.1 only)" 10808; local SOCKS=$PORT_OUT
+  step "Local SOCKS port" "3x-ui sends user traffic into the tunnel through this (127.0.0.1 only)."
+  ask_port "Port" 10808; local SOCKS=$PORT_OUT
   local PANEL
-  echo "The foreign server can reach your 3x-ui panel through the tunnel (for your Telegram bots)."
-  ask "3x-ui panel port to share with the foreign server (0 = none)" "$(detect_xui_port)"; PANEL="$REPLY"
+  step "3x-ui web panel port" "The port you open your 3x-ui panel with in the browser. Your bots on the foreign server reach the panel through the tunnel. 0 = skip."
+  ask "Panel port" "$(detect_xui_port)"; PANEL="$REPLY"
   is_port "$PANEL" || PANEL=0
+  step "Name"
   ask "Name for this Iran server" "iran1"; local NAME="$REPLY"
+  echo
 
   local kp; kp=$("$XRAY" x25519)
   local PRIV PUB
@@ -490,19 +541,24 @@ install_iran() {
     CONNS="$CONNS" SOCKS="$SOCKS" PANEL="$PANEL" NAME="$NAME" py new-iran || { err "Saving settings failed."; return 1; }
 
   self_install; write_units
+  finish_iran
+}
+
+finish_iran() {
   apply_config || return 1
   confirm "Enable BBR + network speed tuning?" y && optimize
   enable_watchdog
-  echo; ok "Iran side is ready."
+  local TPORT; TPORT=$(py get port)
+  echo; ok "${W}Iran side is ready.${N}"
   show_code
   xui_guide
-  warn "If a firewall is active here, allow TCP port $TPORT."
-  echo -e "Open the menu any time with: ${W}azar${N}"
+  echo; warn "If a firewall is active here, allow TCP port $TPORT."
+  echo -e "  ${GR}Open the menu any time:${N} ${W}azar${N}"
 }
 
 read_code() {
   while true; do
-    echo "Paste the pairing code from the Iran server (starts with azar://):"
+    echo -e "  ${ACC}❯${N} ${W}Paste the pairing code from the Iran server${N} ${GR}(azar://…)${N}"
     read -r CODE
     [ -z "$CODE" ] && return 1
     if INFO=$(py check-code "$CODE" 2>/dev/null); then return 0; fi
@@ -514,12 +570,13 @@ add_peer_flow() {
   read_code || return 1
   local tid name ips port net panel
   IFS='|' read -r tid name ips port net panel <<< "$INFO"
-  ok "Iran server: $name  IPs: $ips  port: $port  transport: $net"
+  ok "Iran server ${W}$name${N}  ${GR}·${N} $ips:$port ${GR}·${N} $net"
   local LP=0
   if [ "$panel" != 0 ]; then
     local existing; existing=$(py peers | awk -F'|' -v t="$tid" '$2==t{print $8}')
     KEEP_PORT="$existing"
-    ask_port "Local port on THIS server for the Iran 3x-ui panel (bots use 127.0.0.1:PORT)" "${existing:-$panel}"
+    echo -e "    ${GR}Local port on THIS server that leads to the Iran 3x-ui panel (bots use 127.0.0.1:PORT).${N}"
+    ask_port "Panel port here" "${existing:-$panel}"
     LP=$PORT_OUT; KEEP_PORT=""
   fi
   py add-peer "$CODE" "$LP" || { err "Could not save."; return 1; }
@@ -529,11 +586,11 @@ add_peer_flow() {
 }
 
 wait_connected() { # ips port
-  info "Waiting for the tunnel to connect..."
-  local i n
-  for i in $(seq 1 20); do
-    n=$(conn_count_to "$1" "$2"); [ "$n" -gt 0 ] && { ok "Connected: $n tunnel connection(s) up."; return 0; }; sleep 1
-  done
+  local i n f='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+  for i in $(seq 1 100); do
+    n=$(conn_count_to "$1" "$2"); [ "$n" -gt 0 ] && { printf '\r\033[K'; ok "Connected — ${W}$n${N} tunnel connection(s) up"; return 0; }
+    printf '\r  %b%s%b Waiting for the tunnel to connect… %ss' "$ACC" "${f:$((i % 10)):1}" "$N" "$((i / 5))"; sleep 0.2
+  done; printf '\r\033[K'
   warn "No connection yet. Check: Iran service running, port $2 open on the Iran firewall, and IPs correct."
   warn "Use menu > Logs to see errors."
 }
@@ -549,10 +606,9 @@ conn_count_to() { # ips(comma) port
 
 firewall_lock() {
   local sshp; sshp=$(sshd -T 2>/dev/null | awk '/^port /{print $2; exit}'); sshp=${sshp:-22}
-  line
-  echo -e "${W}Firewall lock${N}: block ALL incoming connections to this foreign server except SSH."
-  echo "Azar does not need any open port here (it connects out to Iran)."
-  echo -e "SSH port that stays open: ${W}$sshp${N}"
+  section "FIREWALL LOCK"
+  echo -e "    Block ALL incoming connections except SSH ${W}($sshp)${N}."
+  echo -e "    ${GR}Azar needs no open port here: it connects out to Iran.${N}"
   warn "Anything else that listens here (other inbounds, webhook bots) will be blocked unless you list it."
   confirm "Enable firewall lock?" y || return 0
   ask "Extra TCP ports to keep open, comma separated (empty = none)" ""
@@ -570,7 +626,7 @@ firewall_unlock() {
 
 install_foreign() {
   need_root; install_deps; install_xray || return 1
-  echo; line; echo -e "${W}Install on FOREIGN server${N}"; line
+  section "INSTALL · FOREIGN SERVER"
   mkdir -p "$ETC"; fix_perms
   [ -f "$STATE" ] && [ "$(role)" = foreign ] || py new-foreign
   self_install; write_units
@@ -578,65 +634,79 @@ install_foreign() {
   confirm "Enable BBR + network speed tuning?" y && optimize
   enable_watchdog
   firewall_lock
-  echo; ok "Foreign side is ready."
-  echo -e "Open the menu any time with: ${W}azar${N}"
+  echo; ok "${W}Foreign side is ready.${N}"
+  echo -e "  ${GR}Open the menu any time:${N} ${W}azar${N}"
 }
 
 # -------------------------------------------------------------- menu --
 status() {
-  line
   local st; st=$(systemctl is-active $SVC 2>/dev/null)
-  echo -e "Role: ${W}$(role)${N}   Service: $( [ "$st" = active ] && echo -e "${G}active${N}" || echo -e "${R}$st${N}")   Xray: $(xray_ver "$XRAY")"
+  section "STATUS"
+  kv "Role" "${W}$(role)${N}"
+  kv "Service" "$(dot "$st")"
+  kv "Xray core" "$(xray_ver "$XRAY")"
   if [ "$(role)" = iran ]; then
     local port socks; port=$(py get port); socks=$(py get socks)
-    echo "IPs: $(py get ips)   Port: $port   Transport: $(py get net)   SNI: $(py get sni)   Connections/IP: $(py get conns)"
-    local n; n=$(ss -tnH state established "( sport = :$port )" 2>/dev/null | wc -l)
-    echo -e "Established tunnel connections: ${W}$n${N}"
-    info "Testing through the tunnel..."
-    local r; r=$(curl -s --noproxy '' -m 10 -o /dev/null -w '%{http_code} %{time_total}' -x socks5h://127.0.0.1:$socks http://www.gstatic.com/generate_204)
-    if [ "${r%% *}" = 204 ]; then ok "Tunnel works. Latency: ${r##* }s"
-      local eip; eip=$(curl -s --noproxy '' -m 10 -x socks5h://127.0.0.1:$socks https://api.ipify.org); echo "Exit IP (foreign): $eip"
-    else err "Tunnel test failed (no foreign server connected?)."; fi
+    kv "Iran IP(s)" "$(py get ips)"
+    kv "Port" "$port"
+    kv "Transport" "$(py get net)  ${GR}·${N}  $(py get conns) per IP"
+    kv "Camouflage" "$(py get sni)"
+    kv "Connections" "${W}$(ss -tnH state established "( sport = :$port )" 2>/dev/null | wc -l)${N} established"
+    spin "Testing through the tunnel…" curl -s --noproxy '' -m 10 -o /tmp/azar.t -w '%{http_code} %{time_total}' \
+      -x socks5h://127.0.0.1:$socks http://www.gstatic.com/generate_204 > /tmp/azar.r
+    local r; r=$(cat /tmp/azar.r 2>/dev/null); rm -f /tmp/azar.r /tmp/azar.t
+    if [ "${r%% *}" = 204 ]; then
+      kv "Tunnel" "${G}● working${N}  ${GR}latency ${r##* }s${N}"
+      local eip; eip=$(curl -s --noproxy '' -m 10 -x socks5h://127.0.0.1:$socks https://api.ipify.org)
+      kv "Exit IP" "${eip:-?}"
+    else kv "Tunnel" "${R}● not working${N}  ${GR}(no foreign server connected?)${N}"; fi
   else
-    local p tid name ips port net conns lp
+    kv "Firewall lock" "$( [ "$(py get fw_lock)" = True ] && echo -e "${G}on${N}" || echo -e "${GR}off${N}")"
+    section "IRAN SERVERS"
+    local p tid name ips port net conns lp up
     while IFS='|' read -r p tid name ips port net conns lp; do
       [ -z "$p" ] && continue
-      echo -e "$p) ${W}$name${N}  $ips:$port  $net  x$conns  -> up: ${W}$(conn_count_to "$ips" "$port")${N}$( [ "$lp" != 0 ] && echo "   panel: 127.0.0.1:$lp")"
+      up=$(conn_count_to "$ips" "$port")
+      echo -e "    ${ACC2}$p${N}  ${W}$name${N}  $( [ "$up" -gt 0 ] && echo -e "${G}● $up up${N}" || echo -e "${R}● down${N}")"
+      echo -e "       ${GR}$ips:$port · $net · x$conns$( [ "$lp" != 0 ] && echo " · panel 127.0.0.1:$lp")${N}"
     done < <(py peers)
-    echo "Firewall lock: $(py get fw_lock)"
   fi
-  line
 }
 
 speedtest() {
   [ "$(role)" = iran ] || { warn "Run the speed test on the Iran server."; return; }
   local socks; socks=$(py get socks)
-  info "Downloading 25 MB through the tunnel..."
-  local r; r=$(curl -s --noproxy '' -m 120 -o /dev/null -w '%{speed_download}' -x socks5h://127.0.0.1:$socks "https://speed.cloudflare.com/__down?bytes=25000000")
-  awk -v b="${r:-0}" 'BEGIN{ if (b>0) printf "Speed: %.1f Mbit/s\n", b*8/1000000; else print "Speed test failed." }'
+  section "SPEED TEST"
+  spin "Downloading 25 MB through the tunnel…" curl -s --noproxy '' -m 120 -o /dev/null -w '%{speed_download}' \
+    -x socks5h://127.0.0.1:$socks "https://speed.cloudflare.com/__down?bytes=25000000" > /tmp/azar.s
+  local r; r=$(cat /tmp/azar.s 2>/dev/null); rm -f /tmp/azar.s
+  awk -v b="${r:-0}" -v g="$G" -v w="$W" -v n="$N" -v rr="$R" 'BEGIN{
+    if (b>0) printf "    %s%s%.1f Mbit/s%s\n", g, w, b*8/1000000, n; else printf "    %sSpeed test failed.%s\n", rr, n }'
 }
 
 logs_menu() {
-  echo "  1) Last 80 lines   2) Live (Ctrl+C to stop)   3) Watchdog log"
-  ask "Choice" 1
+  section "LOGS"
+  item 1 "Last 80 lines"; item 2 "Live  ${GR}(Ctrl+C to stop)${N}"; item 3 "Watchdog log"
+  echo; ask "Choice" 1
   case "$REPLY" in
     2) journalctl -u $SVC -f ;;
-    3) tail -n 50 "$LOGDIR/watchdog.log" 2>/dev/null || echo "(empty)" ;;
+    3) tail -n 50 "$LOGDIR/watchdog.log" 2>/dev/null || echo "    (empty)" ;;
     *) journalctl -u $SVC -n 80 --no-pager ;;
   esac
 }
 
 edit_iran() {
-  echo "  1) Iran IPs ($(py get ips))"
-  echo "  2) Tunnel port ($(py get port))"
-  echo "  3) Transport ($(py get net))"
-  echo "  4) Connections per IP ($(py get conns))"
-  echo "  5) Camouflage domain / SNI ($(py get sni))"
-  echo "  6) Shared panel port ($(py get panel))"
-  echo "  7) Local SOCKS port ($(py get socks))"
-  echo "  8) New keys + IDs (invalidates the old code)"
-  echo "  0) Back"
-  ask "Choice" 0
+  section "EDIT SETTINGS"
+  item 1 "Iran IPs              ${GR}$(py get ips)${N}"
+  item 2 "Tunnel port           ${GR}$(py get port)${N}"
+  item 3 "Transport             ${GR}$(py get net)${N}"
+  item 4 "Connections per IP    ${GR}$(py get conns)${N}"
+  item 5 "Camouflage domain     ${GR}$(py get sni)${N}"
+  item 6 "3x-ui panel port      ${GR}$(py get panel)${N}"
+  item 7 "Local SOCKS port      ${GR}$(py get socks)${N}"
+  item 8 "New keys + IDs        ${GR}new code${N}"
+  item 0 "Back"
+  echo; ask "Choice" 0
   local ch="$REPLY"
   case "$ch" in
     1) ask_ips "$(py get ips)"; py set ips "$IPS" ;;
@@ -644,22 +714,23 @@ edit_iran() {
     3) ask_transport "$( [ "$(py get net)" = xhttp ] && echo 2 || echo 1)"; py set net "$NET" ;;
     4) ask_conns "$(py get conns)"; py set conns "$CONNS" ;;
     5) choose_sni; py set sni "$SNI" ;;
-    6) ask "Panel port (0 = none)" "$(py get panel)"; is_port "$REPLY" || REPLY=0; py set panel "$REPLY" ;;
+    6) ask "3x-ui web panel port (0 = none)" "$(py get panel)"; is_port "$REPLY" || REPLY=0; py set panel "$REPLY" ;;
     7) KEEP_PORT=$(py get socks); ask_port "Local SOCKS port" "$KEEP_PORT"; KEEP_PORT=""; py set socks "$PORT_OUT"; warn "Update the 3x-ui outbound port too." ;;
     8) local kp; kp=$("$XRAY" x25519)
        py set priv "$(echo "$kp" | awk -F': ' 'NR==1{print $2}')"; py set pub "$(echo "$kp" | awk -F': ' 'NR==2{print $2}')"
        py set sid "$(openssl rand -hex 8)"; py set regen 1 ;;
     *) return ;;
   esac
-  apply_config && { [ "$ch" = 7 ] || { warn "Settings changed: paste the NEW code on the foreign server (menu > Add/replace Iran server)."; show_code; }; }
+  apply_config && { [ "$ch" = 7 ] || { warn "Settings changed: paste the NEW code on the foreign server (menu › Iran servers)."; show_code; }; }
 }
 
 peers_menu() {
   status
-  echo "  1) Add / replace an Iran server (paste code)"
-  echo "  2) Remove an Iran server"
-  echo "  0) Back"
-  ask "Choice" 0
+  section "MANAGE"
+  item 1 "Add / replace an Iran server  ${GR}(paste code)${N}"
+  item 2 "Remove an Iran server"
+  item 0 "Back"
+  echo; ask "Choice" 0
   case "$REPLY" in
     1) add_peer_flow ;;
     2) ask "Number to remove" ""; [[ "$REPLY" =~ ^[0-9]+$ ]] && py del-peer "$REPLY" && apply_config ;;
@@ -707,37 +778,62 @@ uninstall() {
 
 update_core() { install_xray force && systemctl restart $SVC && ok "Restarted with Xray $(xray_ver "$XRAY")."; }
 
+header() {
+  local r st t; r=$(role); st=$(systemctl is-active $SVC 2>/dev/null)
+  box_top
+  if [ "$r" = iran ]; then
+    box_row "$(dot "$st")   ${W}IRAN${N} ${GR}· portal${N}"
+    t="$(py get ips):$(py get port) · $(py get net) · $(py get sni)"
+  else
+    box_row "$(dot "$st")   ${W}FOREIGN${N} ${GR}· exit${N}"
+    t="$(py peers | grep -c .) Iran server(s) · firewall $( [ "$(py get fw_lock)" = True ] && echo on || echo off)"
+  fi
+  box_row "${GR}${t:0:$((BOXW - 2))}${N}"
+  box_bot
+}
+
 main_menu() {
   while true; do
-    clear
-    echo -e "${G}=============== Azar Tunnel v$AZAR_VERSION ===============${N}"
+    clear; banner; echo
+    if installed && [ ! -f "$CONF" ]; then
+      warn "The previous install did not finish. Finishing it now with the saved settings…"
+      self_install; write_units
+      if [ "$(role)" = iran ]; then finish_iran
+      elif [ -n "$(py peers)" ]; then
+        apply_config && { confirm "Enable BBR + network speed tuning?" y && optimize; enable_watchdog; firewall_lock; }
+      else rm -f "$STATE"; fi
+      pause; continue
+    fi
     if ! installed; then
-      echo "  1) Install on IRAN server   (users + 3x-ui)"
-      echo "  2) Install on FOREIGN server (traffic exit)"
-      echo "  0) Exit"
-      ask "Choice" ""
-      case "$REPLY" in 1) install_iran; pause ;; 2) install_foreign; pause ;; 0) exit 0 ;; esac
+      section "INSTALL"
+      item 1 "Iran server      ${GR}users + 3x-ui live here${N}"
+      item 2 "Foreign server   ${GR}traffic exits here${N}"
+      item 0 "Exit"
+      echo; ask "Choice" ""
+      case "$REPLY" in 1) install_iran; pause ;; 2) install_foreign; pause ;; 0) echo; exit 0 ;; esac
       continue
     fi
     local r; r=$(role)
-    echo -e "  Role: ${W}$r${N}   Service: $(systemctl is-active $SVC 2>/dev/null)"
-    echo "  1) Status & tunnel test"
+    header
+    section "TUNNEL"
+    item 1 "Status & tunnel test"
     if [ "$r" = iran ]; then
-      echo "  2) Show pairing code"
-      echo "  3) Edit settings"
-      echo "  4) Speed test through tunnel"
-      echo "  5) 3x-ui setup guide"
+      item 2 "Show pairing code"
+      item 3 "Edit settings"
+      item 4 "Speed test"
+      item 5 "3x-ui setup guide"
     else
-      echo "  2) Iran servers (add / replace / remove)"
-      echo "  3) Firewall lock / unlock"
+      item 2 "Iran servers  ${GR}add · replace · remove${N}"
+      item 3 "Firewall lock / unlock"
     fi
-    echo "  6) Logs"
-    echo "  7) Restart tunnel"
-    echo "  8) Network speed tuning (BBR)"
-    echo "  9) Update Xray core"
-    echo " 10) Uninstall"
-    echo "  0) Exit"
-    ask "Choice" ""
+    section "SYSTEM"
+    item 6 "Logs"
+    item 7 "Restart tunnel"
+    item 8 "Network speed tuning  ${GR}BBR${N}"
+    item 9 "Update Xray core"
+    item 10 "Uninstall"
+    item 0 "Exit"
+    echo; ask "Choice" ""
     case "$r:$REPLY" in
       *:1) status; pause ;;
       iran:2) show_code; pause ;;
@@ -747,19 +843,19 @@ main_menu() {
       foreign:2) peers_menu; pause ;;
       foreign:3) if [ "$(py get fw_lock)" = True ]; then confirm "Firewall is locked. Unlock it?" n && firewall_unlock; else firewall_lock; fi; pause ;;
       *:6) logs_menu; pause ;;
-      *:7) systemctl restart $SVC && ok "Restarted."; pause ;;
+      *:7) spin "Restarting…" systemctl restart $SVC && ok "Restarted."; pause ;;
       *:8) optimize; pause ;;
       *:9) update_core; pause ;;
       *:10) uninstall ;;
-      *:0) exit 0 ;;
+      *:0) echo; exit 0 ;;
     esac
   done
 }
 
 case "${1:-}" in
   watchdog) watchdog ;;
-  status) status ;;
-  code) show_code ;;
-  version) echo "Azar Tunnel v$AZAR_VERSION" ;;
+  status) need_root; status ;;
+  code) need_root; show_code ;;
+  version|-v) echo "Azar Tunnel v$AZAR_VERSION" ;;
   *) need_root; main_menu ;;
 esac
