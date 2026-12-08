@@ -9,7 +9,7 @@
 #  The foreign server opens NO ports; it connects to Iran (reverse).
 # =====================================================================
 
-AZAR_VERSION="1.1.0"
+AZAR_VERSION="1.1.1"
 AZAR_REPO_RAW="${AZAR_REPO_RAW:-https://raw.githubusercontent.com/vmmks/azar/main/azar.sh}"
 MIN_XRAY="25.10.15"
 
@@ -73,10 +73,10 @@ spin() { # spin "message" command...   (runs command, shows a spinner)
   local msg="$1"; shift
   "$@" & local pid=$! f='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏' i=0
   while kill -0 "$pid" 2>/dev/null; do
-    printf '\r  %b%s%b %s' "$ACC" "${f:$((i % 10)):1}" "$N" "$msg"; i=$((i + 1)); sleep 0.1
+    printf '\r  %b%s%b %s' "$ACC" "${f:$((i % 10)):1}" "$N" "$msg" >&2; i=$((i + 1)); sleep 0.1
   done
   wait "$pid"; local rc=$?
-  printf '\r\033[K'; return $rc
+  printf '\r\033[K' >&2; return $rc
 }
 
 ask() { # ask "Question" default -> REPLY
