@@ -9,7 +9,7 @@
 #  The foreign server opens NO ports; it connects to Iran (reverse).
 # =====================================================================
 
-AZAR_VERSION="1.1.1"
+AZAR_VERSION="1.2.0"
 AZAR_REPO_RAW="${AZAR_REPO_RAW:-https://raw.githubusercontent.com/vmmks/azar/main/azar.sh}"
 MIN_XRAY="25.10.15"
 
@@ -90,7 +90,8 @@ confirm() { # confirm "Question" y|n
   a="${a:-$d}"; [[ "$a" =~ ^[Yy] ]]
 }
 
-fix_perms() { chown root:nogroup "$ETC" 2>/dev/null; chmod 750 "$ETC"; [ -f "$STATE" ] && chmod 600 "$STATE"; }
+ensure_user() { id -u azar >/dev/null 2>&1 || useradd -r -M -d /nonexistent -s /usr/sbin/nologin azar 2>/dev/null; }
+fix_perms() { ensure_user; chown root:azar "$ETC" 2>/dev/null; chmod 750 "$ETC"; [ -f "$STATE" ] && chmod 600 "$STATE"; }
 need_root() { [ "$(id -u)" -eq 0 ] || { err "Run as root (sudo -i)."; exit 1; }; }
 is_port() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
 port_busy() { ss -ltnH "sport = :$1" 2>/dev/null | grep -q .; }
@@ -105,9 +106,16 @@ STATE = os.environ.get("AZAR_STATE", "/etc/azar/state.json")
 PRIVATE = ["0.0.0.0/8","10.0.0.0/8","100.64.0.0/10","127.0.0.0/8","169.254.0.0/16",
            "172.16.0.0/12","192.168.0.0/16","224.0.0.0/3","::1/128","fc00::/7","fe80::/10"]
 
+def migrate(s):
+    # v1.0/v1.1 Iran state had one tunnel at top level -> move it into "tunnels" (same IDs, old code stays valid)
+    if s.get("role") == "iran" and "tunnels" not in s:
+        s["tunnels"] = [{"tid": s.pop("tid", secrets.token_hex(3)), "name": "foreign1",
+                         "uuids": s.pop("uuids", []), "fwd": s.pop("fwd", str(uuid.uuid4())),
+                         "pin": int(s.get("socks", 10808)) + 1}]
+    return s
 def load():
     try:
-        with open(STATE) as f: return json.load(f)
+        with open(STATE) as f: return migrate(json.load(f))
     except Exception: return {}
 def save(s):
     tmp = STATE + ".tmp"
@@ -117,9 +125,21 @@ def env(k, d=""): return os.environ.get(k, d)
 
 def ensure_uuids(s):
     need = len(s["ips"]) * int(s["conns"])
-    u = s.get("uuids", [])
-    while len(u) < need: u.append(str(uuid.uuid4()))
-    s["uuids"] = u[:need]
+    for t in s.get("tunnels", []):
+        u = t.get("uuids", [])
+        while len(u) < need: u.append(str(uuid.uuid4()))
+        t["uuids"] = u[:need]
+
+def new_tunnel(s, name, pin):
+    t = {"tid": secrets.token_hex(3), "name": name, "uuids": [], "fwd": str(uuid.uuid4()), "pin": int(pin)}
+    s.setdefault("tunnels", []).append(t); ensure_uuids(s); return t
+
+def find(s, key):
+    ts = s.get("tunnels", [])
+    if str(key).isdigit() and 1 <= int(key) <= len(ts): return ts[int(key) - 1]
+    for t in ts:
+        if t["tid"] == key: return t
+    raise SystemExit("no such tunnel")
 
 def server_stream(s):
     st = {"network": s["net"], "security": "reality",
@@ -137,33 +157,41 @@ def client_stream(p):
 
 def gen_iran(s):
     vision = s["net"] == "raw"
-    clients = []
-    for i, u in enumerate(s["uuids"]):
-        c = {"id": u, "email": "r%d@azar" % (i + 1), "reverse": {"tag": "azar-rev"}}
-        if vision: c["flow"] = "xtls-rprx-vision"
-        clients.append(c)
     panel = int(s.get("panel") or 0)
-    if panel:
-        c = {"id": s["fwd"], "email": "fwd@azar"}
-        if vision: c["flow"] = "xtls-rprx-vision"
-        clients.append(c)
+    clients, fwd_emails = [], []
+    inbounds, rules = [], []
+    for t in s.get("tunnels", []):
+        for i, u in enumerate(t["uuids"]):
+            c = {"id": u, "email": "%s-r%d@azar" % (t["tid"], i + 1), "reverse": {"tag": "rev-" + t["tid"]}}
+            if vision: c["flow"] = "xtls-rprx-vision"
+            clients.append(c)
+        if panel:
+            e = "%s-fwd@azar" % t["tid"]; fwd_emails.append(e)
+            c = {"id": t["fwd"], "email": e}
+            if vision: c["flow"] = "xtls-rprx-vision"
+            clients.append(c)
+        if int(t.get("pin") or 0):
+            inbounds.append({"tag": "pin-" + t["tid"], "listen": "127.0.0.1", "port": int(t["pin"]),
+                             "protocol": "socks", "settings": {"udp": True, "ip": "127.0.0.1"}})
+            rules.append({"type": "field", "inboundTag": ["pin-" + t["tid"]], "outboundTag": "rev-" + t["tid"]})
     inbounds = [
         {"tag": "azar-in", "listen": "0.0.0.0", "port": int(s["port"]), "protocol": "vless",
          "settings": {"clients": clients, "decryption": "none"}, "streamSettings": server_stream(s)},
         {"tag": "azar-socks", "listen": "127.0.0.1", "port": int(s["socks"]), "protocol": "socks",
          "settings": {"udp": True, "ip": "127.0.0.1"}},
-    ]
+    ] + inbounds
     outbounds = [{"tag": "block", "protocol": "blackhole"}]
-    rules = []
-    if panel:
+    head = []
+    if panel and fwd_emails:
         outbounds.append({"tag": "panel", "protocol": "freedom", "settings": {"finalRules": [
             {"action": "allow", "network": "tcp", "ip": ["127.0.0.1"], "port": str(panel)},
             {"action": "block"}]}})
-        rules.append({"type": "field", "inboundTag": ["azar-in"], "user": ["fwd@azar"], "outboundTag": "panel"})
-    rules += [{"type": "field", "inboundTag": ["azar-in"], "outboundTag": "block"},
-              {"type": "field", "inboundTag": ["azar-socks"], "outboundTag": "azar-rev"}]
-    return {"log": {"loglevel": "warning", "access": "none"}, "inbounds": inbounds,
-            "outbounds": outbounds, "routing": {"rules": rules}}
+        head.append({"type": "field", "inboundTag": ["azar-in"], "user": fwd_emails, "outboundTag": "panel"})
+    rules = head + [{"type": "field", "inboundTag": ["azar-in"], "outboundTag": "block"},
+                    {"type": "field", "inboundTag": ["azar-socks"], "balancerTag": "pool"}] + rules
+    return {"log": {"loglevel": "warning", "access": "none"}, "inbounds": inbounds, "outbounds": outbounds,
+            "routing": {"balancers": [{"tag": "pool", "selector": ["rev-"], "strategy": {"type": "random"}}],
+                        "rules": rules}}
 
 def gen_foreign(s):
     outbounds = [{"tag": "exit", "protocol": "freedom", "settings": {"finalRules": [
@@ -181,7 +209,7 @@ def gen_foreign(s):
                      "streamSettings": client_stream(p)}
                 if vision: o["settings"]["flow"] = "xtls-rprx-vision"
                 outbounds.append(o)
-        if int(p.get("panel") or 0) and int(p.get("local_panel") or 0):
+        if int(p.get("panel") or 0) and int(p.get("local_panel") or 0) and p.get("fwd"):
             tag = "p%d-panel" % (pi + 1)
             inbounds.append({"tag": tag + "-in", "listen": "127.0.0.1", "port": int(p["local_panel"]),
                              "protocol": "tunnel",
@@ -195,10 +223,11 @@ def gen_foreign(s):
     return {"log": {"loglevel": "warning", "access": "none"}, "inbounds": inbounds,
             "outbounds": outbounds, "routing": {"rules": rules}}
 
-def make_code(s):
-    d = {"v": 1, "tid": s["tid"], "name": s.get("name", "iran"), "ips": s["ips"], "port": int(s["port"]),
-         "net": s["net"], "path": s.get("path", ""), "sni": s["sni"], "pbk": s["pub"], "sid": s["sid"],
-         "conns": int(s["conns"]), "uuids": s["uuids"], "fwd": s.get("fwd", ""), "panel": int(s.get("panel") or 0)}
+def make_code(s, t):
+    d = {"v": 2, "tid": t["tid"], "name": "%s/%s" % (s.get("name", "iran"), t["name"]), "ips": s["ips"],
+         "port": int(s["port"]), "net": s["net"], "path": s.get("path", ""), "sni": s["sni"], "pbk": s["pub"],
+         "sid": s["sid"], "conns": int(s["conns"]), "uuids": t["uuids"], "fwd": t["fwd"],
+         "panel": int(s.get("panel") or 0)}
     return "azar://" + base64.urlsafe_b64encode(json.dumps(d, separators=(",", ":")).encode()).decode().rstrip("=")
 
 def parse_code(c):
@@ -217,25 +246,41 @@ if cmd == "get":
     v = s
     for k in a[0].split("."): v = v[int(k)] if isinstance(v, list) else v.get(k, "")
     print(",".join(map(str, v)) if isinstance(v, list) else v)
+elif cmd == "migrate":
+    save(s)
 elif cmd == "new-iran":
-    s = {"role": "iran", "tid": secrets.token_hex(3), "name": env("NAME", "iran"),
+    s = {"role": "iran", "name": env("NAME", "iran"),
          "ips": [x.strip() for x in env("IPS").split(",") if x.strip()], "port": int(env("PORT")),
          "net": env("NET"), "path": "/" + secrets.token_hex(6), "sni": env("SNI"),
          "priv": env("PRIV"), "pub": env("PUB"), "sid": env("SID"), "conns": int(env("CONNS")),
-         "socks": int(env("SOCKS")), "panel": int(env("PANEL") or 0), "fwd": str(uuid.uuid4())}
-    ensure_uuids(s); save(s)
+         "socks": int(env("SOCKS")), "panel": int(env("PANEL") or 0), "tunnels": []}
+    new_tunnel(s, env("TNAME", "foreign1"), env("PIN", int(env("SOCKS")) + 1)); save(s)
 elif cmd == "new-foreign":
     save({"role": "foreign", "peers": [], "fw_lock": False})
-elif cmd == "set":  # set key value (value parsed as JSON when possible)
+elif cmd == "set":
     try: val = json.loads(a[1])
     except Exception: val = a[1]
     if a[0] == "ips": val = [x.strip() for x in str(a[1]).split(",") if x.strip()]
     s[a[0]] = val
-    if s.get("role") == "iran" and a[0] in ("ips", "conns"): ensure_uuids(s)
-    if a[0] == "regen": s["uuids"] = []; s["fwd"] = str(uuid.uuid4()); s["tid"] = secrets.token_hex(3); s.pop("regen"); ensure_uuids(s)
+    if a[0] == "regen":
+        s.pop("regen")
+        for t in s.get("tunnels", []): t["uuids"] = []; t["fwd"] = str(uuid.uuid4())
+    if s.get("role") == "iran": ensure_uuids(s)
     save(s)
+elif cmd == "tunnels":   # n|tid|name|pin
+    for i, t in enumerate(s.get("tunnels", [])): print("%d|%s|%s|%s" % (i + 1, t["tid"], t["name"], t.get("pin", 0)))
+elif cmd == "pins":
+    print(" ".join(str(t.get("pin", 0)) for t in s.get("tunnels", [])))
+elif cmd == "add-tunnel":
+    t = new_tunnel(s, a[0], a[1]); save(s); print(t["tid"])
+elif cmd == "del-tunnel":
+    t = find(s, a[0]); s["tunnels"].remove(t); save(s)
+elif cmd == "rename-tunnel":
+    find(s, a[0])["name"] = a[1]; save(s)
 elif cmd == "code":
-    print(make_code(s))
+    if s.get("role") != "iran": sys.exit(1)
+    ts = [find(s, a[0])] if a else s.get("tunnels", [])
+    for t in ts: print("%s|%s" % (t["name"], make_code(s, t)))
 elif cmd == "check-code":
     d = parse_code(a[0]); print("%s|%s|%s|%s|%s|%s" % (d["tid"], d.get("name", ""), ",".join(d["ips"]), d["port"], d["net"], d.get("panel", 0)))
 elif cmd == "add-peer":
@@ -328,8 +373,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=nobody
-Group=nogroup
+User=azar
+Group=azar
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
@@ -369,10 +414,10 @@ apply_config() { # generate + validate + (re)start
   if ! echo "$out" | grep -q "Configuration OK"; then
     err "Xray rejected the config:"; echo "$out" | tail -5; rm -f "$nc"; return 1
   fi
-  mv -f "$nc" "$CONF"; chown root:nogroup "$CONF"; chmod 640 "$CONF"
+  mv -f "$nc" "$CONF"; chown root:azar "$CONF"; chmod 640 "$CONF"
   systemctl enable "$SVC" >/dev/null 2>&1
   systemctl restart "$SVC"; sleep 2
-  if systemctl is-active --quiet "$SVC"; then ok "Azar service is running."
+  if systemctl is-active --quiet "$SVC"; then ok "Azar service is running."; echo "$AZAR_VERSION" > "$ETC/version"
   else err "Service failed to start:"; journalctl -u "$SVC" -n 15 --no-pager; return 1; fi
 }
 
@@ -486,10 +531,62 @@ detect_xui_port() {
   echo "${p:-2053}"
 }
 
-show_code() {
+show_code() { # show_code [tunnel-number]
   section "PAIRING CODE"
-  echo -e "    ${GR}Paste it on the FOREIGN server. Keep it private: it holds the tunnel keys.${N}"
-  echo; py code; echo
+  echo -e "    ${GR}Paste on the FOREIGN server. Keep private: it holds the tunnel keys.${N}"
+  local name code
+  while IFS='|' read -r name code; do
+    [ -z "$code" ] && continue
+    echo; echo -e "  ${ACC2}▸${N} ${W}$name${N}"; echo "$code"
+  done < <(py code $1)
+  echo
+}
+
+next_pin() { # first free local port after the pool SOCKS port
+  local p; p=$(( $(py get socks) + 1 )); local used; used=" $(py pins) "
+  while [[ "$used" == *" $p "* ]] || port_busy "$p"; do p=$((p + 1)); done; echo "$p"
+}
+
+tunnel_ok() { # tunnel_ok PORT -> 0 if traffic passes through that local SOCKS port
+  [ "$(curl -s --noproxy '' -m 6 -o /dev/null -w '%{http_code}' -x socks5h://127.0.0.1:"$1" http://www.gstatic.com/generate_204)" = 204 ]
+}
+
+tunnels_list() { # Iran: list tunnels with live state
+  local n tid name pin
+  while IFS='|' read -r n tid name pin; do
+    [ -z "$n" ] && continue
+    printf '  %b⠿%b checking %s…' "$ACC" "$N" "$name" >&2
+    if tunnel_ok "$pin"; then st="${G}● connected${N}"; else st="${R}● no foreign link${N}"; fi
+    printf '\r\033[K' >&2
+    echo -e "    ${ACC2}$n${N}  ${W}$name${N}  $st"
+    echo -e "       ${GR}id $tid · pinned SOCKS 127.0.0.1:$pin${N}"
+  done < <(py tunnels)
+}
+
+tunnels_menu() { # Iran: foreign servers (tunnels)
+  section "TUNNELS · FOREIGN SERVERS"
+  echo -e "    ${GR}All tunnels share the pool SOCKS port $(py get socks) (balanced + auto failover).${N}"
+  echo; tunnels_list
+  section "MANAGE"
+  item 1 "Add a foreign server  ${GR}(new tunnel + code)${N}"
+  item 2 "Show a tunnel's code"
+  item 3 "Delete a tunnel"
+  item 4 "Rename a tunnel"
+  item 0 "Back"
+  echo; ask "Choice" 0
+  case "$REPLY" in
+    1) local cnt; cnt=$(py tunnels | grep -c .)
+       ask "Name for the new foreign server" "foreign$((cnt + 1))"; local nm="${REPLY// /_}"
+       py add-tunnel "$nm" "$(next_pin)" >/dev/null && apply_config && { ok "Tunnel ${W}$nm${N} added."; show_code "$((cnt + 1))"; } ;;
+    2) ask "Tunnel number" 1; py code "$REPLY" >/dev/null 2>&1 && show_code "$REPLY" || err "No such tunnel." ;;
+    3) ask "Tunnel number to delete" ""; local d="$REPLY"
+       local nm; nm=$(py tunnels | awk -F'|' -v n="$d" '$1==n{print $3}')
+       [ -z "$nm" ] && { err "No such tunnel."; return; }
+       confirm "Delete tunnel ${nm}? That foreign server loses access immediately." n || return
+       py del-tunnel "$d" && apply_config && ok "Tunnel ${W}$nm${N} deleted."
+       [ "$(py tunnels | grep -c .)" = 0 ] && warn "No tunnels left: add a foreign server to carry traffic again." ;;
+    4) ask "Tunnel number" 1; local r="$REPLY"; ask "New name" ""; [ -n "$REPLY" ] && py rename-tunnel "$r" "${REPLY// /_}" && ok "Renamed. (Shows on the foreign side after you re-paste its code.)" ;;
+  esac
 }
 
 xui_guide() {
@@ -503,6 +600,12 @@ xui_guide() {
   echo
   echo -e "    ${GR}Outbound JSON:${N}"
   echo "    {\"tag\":\"azar\",\"protocol\":\"socks\",\"settings\":{\"servers\":[{\"address\":\"127.0.0.1\",\"port\":$sp}]}}"
+  echo
+  echo -e "    ${W}Port $sp${N} = pool: all foreign servers, balanced, auto failover."
+  echo -e "    ${GR}To send some inbounds through ONE foreign server only, add another socks"
+  echo -e "    outbound with that tunnel's pinned port and route those inbounds to it:${N}"
+  local n tid name pin
+  while IFS='|' read -r n tid name pin; do [ -n "$n" ] && echo -e "      ${ACC2}·${N} $name  ${GR}→${N} 127.0.0.1:${W}$pin${N}"; done < <(py tunnels)
 }
 
 # ----------------------------------------------------------- install --
@@ -538,7 +641,7 @@ install_iran() {
   [ -n "$PRIV" ] && [ -n "$PUB" ] || { err "Key generation failed."; return 1; }
   mkdir -p "$ETC"; fix_perms
   IPS="$IPS" PORT="$TPORT" NET="$NET" SNI="$SNI" PRIV="$PRIV" PUB="$PUB" SID="$(openssl rand -hex 8)" \
-    CONNS="$CONNS" SOCKS="$SOCKS" PANEL="$PANEL" NAME="$NAME" py new-iran || { err "Saving settings failed."; return 1; }
+    CONNS="$CONNS" SOCKS="$SOCKS" PANEL="$PANEL" NAME="$NAME" TNAME=foreign1 PIN=$((SOCKS + 1)) py new-iran || { err "Saving settings failed."; return 1; }
 
   self_install; write_units
   finish_iran
@@ -656,18 +759,20 @@ status() {
       -x socks5h://127.0.0.1:$socks http://www.gstatic.com/generate_204 > /tmp/azar.r
     local r; r=$(cat /tmp/azar.r 2>/dev/null); rm -f /tmp/azar.r /tmp/azar.t
     if [ "${r%% *}" = 204 ]; then
-      kv "Tunnel" "${G}● working${N}  ${GR}latency ${r##* }s${N}"
+      kv "Pool" "${G}● working${N}  ${GR}latency ${r##* }s${N}"
       local eip; eip=$(curl -s --noproxy '' -m 10 -x socks5h://127.0.0.1:$socks https://api.ipify.org)
       kv "Exit IP" "${eip:-?}"
-    else kv "Tunnel" "${R}● not working${N}  ${GR}(no foreign server connected?)${N}"; fi
+    else kv "Pool" "${R}● not working${N}  ${GR}(no foreign server linked)${N}"; fi
+    section "TUNNELS"
+    tunnels_list
   else
     kv "Firewall lock" "$( [ "$(py get fw_lock)" = True ] && echo -e "${G}on${N}" || echo -e "${GR}off${N}")"
-    section "IRAN SERVERS"
+    section "TUNNELS · IRAN SERVERS"
     local p tid name ips port net conns lp up
     while IFS='|' read -r p tid name ips port net conns lp; do
       [ -z "$p" ] && continue
       up=$(conn_count_to "$ips" "$port")
-      echo -e "    ${ACC2}$p${N}  ${W}$name${N}  $( [ "$up" -gt 0 ] && echo -e "${G}● $up up${N}" || echo -e "${R}● down${N}")"
+      echo -e "    ${ACC2}$p${N}  ${W}$name${N}  $( [ "$up" -gt 0 ] && echo -e "${G}● $up TCP link(s)${N}" || echo -e "${R}● no link${N}")"
       echo -e "       ${GR}$ips:$port · $net · x$conns$( [ "$lp" != 0 ] && echo " · panel 127.0.0.1:$lp")${N}"
     done < <(py peers)
   fi
@@ -721,19 +826,23 @@ edit_iran() {
        py set sid "$(openssl rand -hex 8)"; py set regen 1 ;;
     *) return ;;
   esac
-  apply_config && { [ "$ch" = 7 ] || { warn "Settings changed: paste the NEW code on the foreign server (menu › Iran servers)."; show_code; }; }
+  apply_config && { [ "$ch" = 7 ] && return 0
+    warn "Shared settings changed: EVERY foreign server needs its NEW code (foreign menu › 2 › 1)."; show_code; }
 }
 
 peers_menu() {
   status
   section "MANAGE"
-  item 1 "Add / replace an Iran server  ${GR}(paste code)${N}"
-  item 2 "Remove an Iran server"
+  item 1 "Add / update a tunnel  ${GR}(paste an Iran code)${N}"
+  item 2 "Delete a tunnel"
   item 0 "Back"
   echo; ask "Choice" 0
   case "$REPLY" in
     1) add_peer_flow ;;
-    2) ask "Number to remove" ""; [[ "$REPLY" =~ ^[0-9]+$ ]] && py del-peer "$REPLY" && apply_config ;;
+    2) ask "Tunnel number to delete" ""; local d="$REPLY"
+       local nm; nm=$(py peers | awk -F'|' -v n="$d" '$1==n{print $3}')
+       [ -z "$nm" ] && { err "No such tunnel."; return; }
+       confirm "Delete tunnel to ${nm}?" n && py del-peer "$d" && apply_config && ok "Tunnel ${W}$nm${N} deleted." ;;
   esac
 }
 
@@ -772,7 +881,7 @@ uninstall() {
   systemctl daemon-reload
   confirm "Remove network tuning (BBR) too?" n && { rm -f "$SYSCTL_FILE"; sysctl --system >/dev/null 2>&1; }
   rm -rf "$BASE" "$ETC" "$LOGDIR" /run/azar
-  rm -f "$BIN"
+  rm -f "$BIN"; userdel azar 2>/dev/null
   ok "Azar Tunnel removed."; exit 0
 }
 
@@ -783,16 +892,42 @@ header() {
   box_top
   if [ "$r" = iran ]; then
     box_row "$(dot "$st")   ${W}IRAN${N} ${GR}· portal${N}"
-    t="$(py get ips):$(py get port) · $(py get net) · $(py get sni)"
+    t="$(py tunnels | grep -c .) tunnel(s) · $(py get ips):$(py get port) · $(py get net) · $(py get sni)"
   else
     box_row "$(dot "$st")   ${W}FOREIGN${N} ${GR}· exit${N}"
-    t="$(py peers | grep -c .) Iran server(s) · firewall $( [ "$(py get fw_lock)" = True ] && echo on || echo off)"
+    t="$(py peers | grep -c .) tunnel(s) · firewall $( [ "$(py get fw_lock)" = True ] && echo on || echo off)"
   fi
   box_row "${GR}${t:0:$((BOXW - 2))}${N}"
   box_bot
 }
 
+upgrade_existing() { # bring an older install up to this version (state, service, config)
+  installed && [ -f "$CONF" ] || return 0
+  [ "$(cat "$ETC/version" 2>/dev/null)" = "$AZAR_VERSION" ] && return 0
+  info "Upgrading this install to v$AZAR_VERSION…"
+  local src; src=$(readlink -f "$0" 2>/dev/null); [ "$src" = "$BIN" ] || self_install >/dev/null
+  py migrate; write_units; fix_perms
+  apply_config >/dev/null && ok "Upgraded to v$AZAR_VERSION."
+  sleep 1
+}
+
+update_self() { # download the newest azar.sh from GitHub and apply it
+  section "UPDATE FROM GITHUB"
+  local tmp; tmp=$(mktemp)
+  spin "Checking GitHub…" curl -fsSL --connect-timeout 15 -m 90 "$AZAR_REPO_RAW?t=$(date +%s)" -o "$tmp" \
+    || { err "Could not reach GitHub from this server."; rm -f "$tmp"; return 1; }
+  if ! grep -q '^AZAR_VERSION=' "$tmp" || ! bash -n "$tmp" 2>/dev/null; then err "Downloaded file is not a valid Azar script."; rm -f "$tmp"; return 1; fi
+  local nv; nv=$(grep -m1 '^AZAR_VERSION=' "$tmp" | cut -d'"' -f2)
+  kv "Installed" "v$AZAR_VERSION"; kv "On GitHub" "v$nv"
+  if [ "$nv" = "$AZAR_VERSION" ]; then ok "Already up to date."; rm -f "$tmp"; return 0; fi
+  confirm "Update to v$nv now?" y || { rm -f "$tmp"; return 0; }
+  install -m 755 "$tmp" "$BIN"; rm -f "$tmp"
+  ok "Downloaded v$nv. Applying…"; sleep 1
+  exec "$BIN"
+}
+
 main_menu() {
+  upgrade_existing
   while true; do
     clear; banner; echo
     if installed && [ ! -f "$CONF" ]; then
@@ -818,25 +953,26 @@ main_menu() {
     section "TUNNEL"
     item 1 "Status & tunnel test"
     if [ "$r" = iran ]; then
-      item 2 "Show pairing code"
+      item 2 "Tunnels  ${GR}foreign servers · add · delete · codes${N}"
       item 3 "Edit settings"
       item 4 "Speed test"
       item 5 "3x-ui setup guide"
     else
-      item 2 "Iran servers  ${GR}add · replace · remove${N}"
+      item 2 "Tunnels  ${GR}Iran servers · add · delete${N}"
       item 3 "Firewall lock / unlock"
     fi
     section "SYSTEM"
     item 6 "Logs"
     item 7 "Restart tunnel"
     item 8 "Network speed tuning  ${GR}BBR${N}"
-    item 9 "Update Xray core"
-    item 10 "Uninstall"
+    item 9 "Update Azar  ${GR}from GitHub${N}"
+    item 10 "Update Xray core"
+    item 11 "Uninstall everything"
     item 0 "Exit"
     echo; ask "Choice" ""
     case "$r:$REPLY" in
       *:1) status; pause ;;
-      iran:2) show_code; pause ;;
+      iran:2) tunnels_menu; pause ;;
       iran:3) edit_iran; pause ;;
       iran:4) speedtest; pause ;;
       iran:5) xui_guide; pause ;;
@@ -845,8 +981,9 @@ main_menu() {
       *:6) logs_menu; pause ;;
       *:7) spin "Restarting…" systemctl restart $SVC && ok "Restarted."; pause ;;
       *:8) optimize; pause ;;
-      *:9) update_core; pause ;;
-      *:10) uninstall ;;
+      *:9) update_self; pause ;;
+      *:10) update_core; pause ;;
+      *:11) uninstall ;;
       *:0) echo; exit 0 ;;
     esac
   done
@@ -855,7 +992,8 @@ main_menu() {
 case "${1:-}" in
   watchdog) watchdog ;;
   status) need_root; status ;;
-  code) need_root; show_code ;;
+  code) need_root; show_code "$2" ;;
+  update) need_root; update_self ;;
   version|-v) echo "Azar Tunnel v$AZAR_VERSION" ;;
   *) need_root; main_menu ;;
 esac
